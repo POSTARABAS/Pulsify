@@ -354,7 +354,28 @@ public:
                                    QDir::homePath() + QStringLiteral("/.local/bin") };
         return QStandardPaths::findExecutable(QStringLiteral("yt-dlp"), dirs);
     }
-    bool available() const { return !binary().isEmpty(); }
+    // ---- which extractor does the work: yt-dlp, or the NewPipe bridge (needs Java 11+)
+    static bool useNewPipe() { return QSettings().value(QStringLiteral("yt/backend")).toString() == QLatin1String("newpipe"); }
+    static QString newPipeJar()
+    {
+        const QString p = QCoreApplication::applicationDirPath() + QStringLiteral("/newpipe-bridge.jar");
+        return QFileInfo::exists(p) ? p : QString();
+    }
+    static QString javaExe()
+    {
+        const QString home = qEnvironmentVariable("JAVA_HOME");
+        if (!home.isEmpty()) {
+            const QString p = QStandardPaths::findExecutable(QStringLiteral("java"), { home + QStringLiteral("/bin") });
+            if (!p.isEmpty()) return p;
+        }
+        return QStandardPaths::findExecutable(QStringLiteral("java"));
+    }
+
+    bool available() const
+    {
+        if (useNewPipe()) return !newPipeJar().isEmpty() && !javaExe().isEmpty();
+        return !binary().isEmpty();
+    }
 
     void setCustomBinary(const QString& path)
     {
@@ -416,6 +437,34 @@ public:
     {
         m_searchTok = 0;
         if (m_search) { m_search->kill(); m_search = nullptr; }
+    }
+
+    // ---- YouTube playlists matching a query (the normal search only returns videos)
+    struct PlaylistHit { QString id, title, thumb; };
+    void searchPlaylists(const QString& query, std::function<void(const QVector<PlaylistHit>&)> cb)
+    {
+        const QString url = QStringLiteral("https://www.youtube.com/results?sp=EgIQAw%253D%253D&search_query=")
+                          + QString::fromLatin1(QUrl::toPercentEncoding(query));
+        QProcess* p = spawn({ QStringLiteral("--flat-playlist"), QStringLiteral("--dump-json"),
+                              QStringLiteral("--no-warnings"), QStringLiteral("--ignore-config"),
+                              QStringLiteral("--playlist-end"), QStringLiteral("12"),
+                              QStringLiteral("--socket-timeout"), QStringLiteral("15"),
+                              QStringLiteral("--"), url });
+        connect(p, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this, [p, cb] {
+            QVector<PlaylistHit> hits;
+            for (const QByteArray& line : p->readAllStandardOutput().split('\n')) {
+                const QJsonObject o = QJsonDocument::fromJson(line).object();
+                PlaylistHit h;
+                h.id = o.value(QLatin1String("id")).toString();
+                h.title = o.value(QLatin1String("title")).toString();
+                const QJsonArray th = o.value(QLatin1String("thumbnails")).toArray();
+                if (!th.isEmpty()) h.thumb = th.last().toObject().value(QLatin1String("url")).toString();
+                if (!h.title.isEmpty() && playlistIdFromLink(h.id) == h.id && h.id.size() > 12) hits.push_back(h);
+            }
+            p->deleteLater();
+            cb(hits);
+        });
+        QTimer::singleShot(45000, p, [p] { if (p->state() != QProcess::NotRunning) p->kill(); });
     }
 
     // ---- independent, non-streaming searches used by the Home shelves.
@@ -594,7 +643,7 @@ public:
     // YouTube changes often; `yt-dlp -U` fixes most sudden failures.
     void selfUpdate()
     {
-        if (!available()) { emit toolFinished(false, QStringLiteral("yt-dlp not found")); return; }
+        if (binary().isEmpty()) { emit toolFinished(false, QStringLiteral("yt-dlp not found")); return; }
         emit toolMessage(QStringLiteral("Updating yt-dlp..."));
         QProcess* p = spawn({ QStringLiteral("-U") });
         connect(p, &QProcess::errorOccurred, this, [this, p](QProcess::ProcessError e) {
@@ -796,7 +845,10 @@ private:
             a->flags |= CREATE_NO_WINDOW;       // no console flash from a GUI app
         });
 #endif
-        p->start(binary(), args);
+        if (useNewPipe() && args != QStringList{ QStringLiteral("-U") })     // updating is always yt-dlp
+            p->start(javaExe(), QStringList{ QStringLiteral("-jar"), newPipeJar() } + args);
+        else
+            p->start(binary(), args);
         return p;
     }
 

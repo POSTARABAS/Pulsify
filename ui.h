@@ -662,6 +662,7 @@ public:
 signals:
     void contextRequested(const QPoint& globalPos);
     void trackDropped(int trackId);
+    void playRequested();
 
 protected:
     void enterEvent(QEnterEvent*) override { m_hover.to(1.0, 150); }
@@ -673,7 +674,12 @@ protected:
     }
     void mouseReleaseEvent(QMouseEvent* e) override
     {
-        QAbstractButton::mouseReleaseEvent(e);
+        if (e->button() == Qt::LeftButton && e->position().x() < 62) {   // the cover plays / pauses
+            setDown(false);
+            emit playRequested();
+        } else {
+            QAbstractButton::mouseReleaseEvent(e);
+        }
         m_press.to(1.0, 520, bounce(2.4));
     }
     void contextMenuEvent(QContextMenuEvent* e) override { emit contextRequested(e->globalPos()); }
@@ -719,8 +725,29 @@ protected:
 
         const QRectF cov(r.left() + 8, r.center().y() - 24, 48, 48);
         drawPlaylistCover(&p, cov, m_covers, 5);
+        if (hv > 0.02) {
+            p.save();
+            p.setOpacity(hv);
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(0, 0, 0, 140));
+            p.drawRoundedRect(cov, 5, 5);
+            p.setBrush(Qt::white);
+            const QPointF c = cov.center();
+            p.drawPolygon(QPolygonF() << c + QPointF(-6, -9) << c + QPointF(10, 0) << c + QPointF(-6, 9));
+            p.restore();
+        }
+        if (m_playingFrom) {                              // little speaker, like Spotify
+            const QPointF c(r.right() - 16, r.center().y());
+            p.setPen(Qt::NoPen);
+            p.setBrush(Theme::accent());
+            p.drawPolygon(QPolygonF() << c + QPointF(-6, -3) << c + QPointF(-3, -3) << c + QPointF(1, -7)
+                                      << c + QPointF(1, 7) << c + QPointF(-3, 3) << c + QPointF(-6, 3));
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QPen(Theme::accent(), 1.5));
+            p.drawArc(QRectF(c.x() - 3, c.y() - 6, 10, 12), -60 * 16, 120 * 16);
+        }
 
-        const qreal tx = cov.right() + 12, tw = r.right() - 8 - tx;
+        const qreal tx = cov.right() + 12, tw = r.right() - (m_playingFrom ? 30 : 8) - tx;
         const QFont nf = Theme::font(15, QFont::Medium), sf = Theme::font(13);
         p.setPen(m_playingFrom ? Theme::accent() : Theme::fg());
         p.setFont(nf);

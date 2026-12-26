@@ -12,15 +12,13 @@
 //  SettingsDialog: yt-dlp install/update, JS runtime status, cookies, Google account,
 //  lyrics, playback mode
 // ============================================================================
-class SettingsDialog : public QDialog
+class SettingsDialog : public QWidget
 {
     Q_OBJECT
 public:
     explicit SettingsDialog(GoogleAccount* auth, DiscordRpc* rpc, QWidget* parent = nullptr)
-        : QDialog(parent), m_auth(auth), m_rpc(rpc)
+        : QWidget(parent), m_auth(auth), m_rpc(rpc)
     {
-        setWindowTitle(QStringLiteral("Settings"));
-        setMinimumWidth(600);
         auto* v = new QVBoxLayout(this);
         v->setSpacing(14);
 
@@ -58,6 +56,31 @@ public:
         ytBox->addLayout(ytRow);
         ytBox->addWidget(m_progress);
         ytBox->addWidget(m_note);
+        auto* backend = new QComboBox;
+        backend->addItem(QStringLiteral("yt-dlp"), QStringLiteral("ytdlp"));
+        backend->addItem(QStringLiteral("NewPipe"), QStringLiteral("newpipe"));
+        backend->setCurrentIndex(YtDlp::useNewPipe() ? 1 : 0);
+        auto* backendNote = new QLabel;
+        backendNote->setWordWrap(true);
+        auto describe = [backendNote] {
+            QString t;
+            if (YtDlp::useNewPipe()) {
+                if (YtDlp::newPipeJar().isEmpty())  t = QStringLiteral("newpipe-bridge.jar is missing from Pulsify's folder.");
+                else if (YtDlp::javaExe().isEmpty()) t = QStringLiteral("Install Java 11 or newer, then restart Pulsify.");
+                else t = QStringLiteral("Java found. Browser cookies aren't used with NewPipe.");
+            }
+            backendNote->setText(t);
+            backendNote->setVisible(!t.isEmpty());
+        };
+        connect(backend, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [backend, describe](int) {
+            QSettings().setValue(QStringLiteral("yt/backend"), backend->currentData().toString());
+            describe();
+        });
+        describe();
+        auto* backendBox = new QVBoxLayout;
+        backendBox->addWidget(backend);
+        backendBox->addWidget(backendNote);
+        form->addRow(QStringLiteral("YouTube engine"), backendBox);
         form->addRow(QStringLiteral("yt-dlp"), ytBox);
 
         // --- JS runtime
@@ -194,10 +217,6 @@ public:
         m_scroll->setFrameShape(QFrame::NoFrame);
         m_scroll->setWidget(inner);
         v->addWidget(m_scroll, 1);
-        resize(680, 700);
-
-        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close);
-        v->addWidget(buttons);
 
         QSettings s;
         const int ci = m_cookies->findData(s.value(QStringLiteral("yt/cookies")).toString());
@@ -216,7 +235,6 @@ public:
             });
         }
 
-        connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::accept);
         connect(m_install, &QPushButton::clicked, this, &SettingsDialog::installOrUpdate);
         connect(browse, &QPushButton::clicked, this, &SettingsDialog::chooseFile);
         connect(recheck, &QPushButton::clicked, this, [this] { refresh(); });

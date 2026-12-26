@@ -15,6 +15,7 @@ struct PlaylistEntry {
     QString videoId;              // YouTube id (online == true)
     QString title, artist, album;
     qint64  durationMs = 0;
+    qint64  addedMs = 0;          // when it was put in the playlist (0 = unknown, older data)
 
     QString key() const
     {
@@ -147,7 +148,7 @@ public:
         for (const PlaylistEntry& e : entries) {
             if (seen.contains(e.key())) continue;
             seen.insert(e.key());
-            p.entries.push_back(e);
+            p.entries.push_back(stamped(e));
         }
         const QString id = p.id;
         m_lists.prepend(p);
@@ -166,7 +167,7 @@ public:
         for (const PlaylistEntry& e : entries) {
             if (have.contains(e.key())) continue;
             have.insert(e.key());
-            p->entries.push_back(e);
+            p->entries.push_back(stamped(e));
             ++n;
         }
         if (n) save();
@@ -206,7 +207,7 @@ public:
         if (!p) return false;
         for (const PlaylistEntry& x : p->entries)
             if (x.key() == e.key()) return false;
-        p->entries.push_back(e);
+        p->entries.push_back(stamped(e));
         save();
         return true;
     }
@@ -232,6 +233,12 @@ public:
     }
 
 private:
+    static PlaylistEntry stamped(PlaylistEntry e)
+    {
+        e.addedMs = QDateTime::currentMSecsSinceEpoch();
+        return e;
+    }
+
     static QJsonObject entryToJson(const PlaylistEntry& e)
     {
         QJsonObject o;
@@ -242,6 +249,7 @@ private:
         o.insert(QStringLiteral("a"), e.artist);
         o.insert(QStringLiteral("b"), e.album);
         o.insert(QStringLiteral("d"), double(e.durationMs));
+        if (e.addedMs > 0) o.insert(QStringLiteral("at"), double(e.addedMs));
         return o;
     }
 
@@ -255,6 +263,7 @@ private:
         e.artist = o.value(QLatin1String("a")).toString();
         e.album = o.value(QLatin1String("b")).toString();
         e.durationMs = qint64(o.value(QLatin1String("d")).toDouble());
+        e.addedMs = qint64(o.value(QLatin1String("at")).toDouble());
         return e;
     }
 
