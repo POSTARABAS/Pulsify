@@ -10,6 +10,8 @@
 #include "library.h"
 #include "online.h"
 #include "playlists.h"
+#include "playqueue.h"
+#include "panels.h"
 #include "google.h"
 #include "importdialog.h"
 #include "dialogs.h"
@@ -121,7 +123,7 @@ protected:
     }
 
 private:
-    enum Tab { TabHome = 0, TabLibrary = 1, TabPlaylist = 2 };       // Home (online) is the first tab
+    enum Tab { TabHome = 0, TabLibrary = 1, TabPlaylist = 2, TabSettings = 3 };       // Home (online) is the first tab
     enum class Banner { None, Setup, Update, Busy };
     enum class Src { None, Library, Playlist, Other };               // where the current queue came from
     enum class MenuFrom { Library, Search, Playlist, Other };
@@ -162,7 +164,10 @@ private:
         m_stack->addWidget(m_onlinePage);     // 0 = Home / search (online)
         m_stack->addWidget(m_page);           // 1 = offline library
         m_stack->addWidget(m_plPage);         // 2 = open playlist
+        m_settingsPage = new SettingsPage;
+        m_stack->addWidget(m_settingsPage);   // 3 = settings and themes
         upper->addWidget(m_stack, 1);
+        wireSettingsPage();
 
         root->addWidget(m_upper, 1);
         root->addWidget(buildPlayerBar());
@@ -177,6 +182,11 @@ private:
         m_upper->layout()->addWidget(m_infoHost);    // far right, next to the pages
         connect(m_infoPanel, &InfoPanel::closeRequested, this, [this] { m_infoHost->setOpen(false); });
         connect(m_infoHost, &SlideHost::openChanged, this, [this](bool on) { if (m_infoBtn) m_infoBtn->setActive(on); });
+        m_queuePanel = new QueuePanel;
+        m_queueHost = new SlideHost(m_queuePanel, QueuePanel::kWidth, m_upper);
+        m_upper->layout()->addWidget(m_queueHost);
+        m_q.setValidator([this](int id) { return trackById(id) != nullptr; });
+        wireQueuePanel();
         m_sheet->raise();                            // the full-screen sheet always stays on top
         m_toast->raise();
 
@@ -214,6 +224,68 @@ private:
         });
 
         wireUi();
+    }
+
+    void wireSettingsPage()
+    {
+        m_settingsPage->onBack = [this] { closeSettings(); };
+        m_settingsPage->makeGeneral = [this] { return new SettingsDialog(m_google, m_rpc); };
+        m_settingsPage->makeThemes = [this] {
+            auto* t = new ThemeDialog(nullptr);
+            t->onDone = [this] { m_settingsPage->dropThemes(); closeSettings(); };
+            return t;
+        };
+        m_settingsPage->keepThemes = [](QWidget* w) { static_cast<ThemeDialog*>(w)->onDone = nullptr; static_cast<ThemeDialog*>(w)->accept(); };
+    }
+    void openSettings(int tab)
+    {
+        if (m_sheet->isOpen()) m_sheet->closeSheet();
+        if (m_stack->currentIndex() != TabSettings) m_backTab = m_stack->currentIndex();
+        m_settingsPage->open(tab);
+        showTab(TabSettings);
+    }
+    void closeSettings() { if (m_stack->currentIndex() == TabSettings) showTab(m_backTab); }
+
+    void toggleQueue()
+    {
+        const bool open = !m_queueHost->isOpen();
+        if (open) { m_infoHost->setOpen(false); }
+        m_queueHost->setOpen(open);
+        m_queueBtn->setActive(open);
+        refreshQueuePanel();
+    }
+    void wireQueuePanel()
+    {
+        m_queuePanel->onJump = [this](bool queued, int i) {
+            const int id = queued ? m_q.jumpQueued(i) : m_q.jumpUpcoming(i);
+            if (id >= 0) playId(id);
+        };
+        m_queuePanel->onEdit = [this](const QVector<int>& queued, const QVector<int>& rest) {
+            m_q.setUpcoming(queued, rest);
+            refreshQueuePanel();
+            prefetchNext();
+        };
+    }
+    QString contextName() const
+    {
+        if (m_src == Src::Playlist)
+            if (const Playlist* pl = m_store.find(m_srcKey)) return pl->name;
+        return m_src == Src::Library ? QStringLiteral("Your Library") : QStringLiteral("this list");
+    }
+    void refreshQueuePanel()
+    {
+        if (!m_queuePanel || !m_queueHost->isOpen()) return;
+        auto rows = [this](const QVector<int>& ids) {
+            QVector<QueuePanel::Row> out;
+            for (int id : ids) {
+                if (out.size() >= 100) break;
+                if (const Track* t = trackById(id)) out.push_back({ id, t->title, t->artist });
+            }
+            return out;
+        };
+        QVector<int> now;
+        if (m_currentId >= 0) now << m_currentId;
+        m_queuePanel->show(rows(now), rows(m_q.queued()), rows(m_q.upcoming()), contextName());
     }
 
     QWidget* buildSidebar()
@@ -444,6 +516,7 @@ private:
         m_themeBtn->setFixedHeight(36);
         m_themeBtn->setToolTip(QStringLiteral("Themes, gradients and custom backgrounds (Ctrl+T)"));
         sty(m_themeBtn, Theme::origSheet(m_refreshBtn));
+        for (QPushButton* b : { m_refreshBtn, m_themeBtn }) b->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
         rl->addWidget(m_themeBtn);
         // Settings button (yt-dlp, JS runtime, cookies, lyrics, Google account)
         auto* settingsBtn = new QPushButton(QStringLiteral("Settings"));
@@ -452,8 +525,9 @@ private:
         settingsBtn->setFixedHeight(36);
         settingsBtn->setToolTip(QStringLiteral("Settings (yt-dlp, lyrics, Google account)"));
         sty(settingsBtn, Theme::origSheet(m_refreshBtn));
+        settingsBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
         rl->addWidget(settingsBtn);
-        connect(settingsBtn, &QPushButton::clicked, this, [this] { openSettingsDialog(); });
+        connect(settingsBtn, &QPushButton::clicked, this, [this] { openSettings(0); });
         m_avatar = new AvatarButton(44);
         rl->addWidget(m_avatar);
         top->addStretch(1);
@@ -553,6 +627,9 @@ private:
         v->addWidget(m_shPlaylists);
         v->addWidget(m_shRecent);
         v->addWidget(m_shMore);
+        m_shYtHome = new Shelf(QStringLiteral("Playlists for you"));
+        v->addWidget(m_shYtHome);
+        m_shYtHome->hide();
         for (int i = 0; i < kDiscoverCount; ++i) {
             auto* s = new Shelf(QString::fromUtf8(kDiscover[i].title));
             m_disc.push_back(s);
@@ -617,8 +694,11 @@ private:
         h->addLayout(rightCol, 7);
         v->addWidget(m_heroWrap);
 
-        m_shPlRes = new Shelf(QStringLiteral("Playlists"));
+        m_shPlRes = new Shelf(QStringLiteral("Your playlists"));
         v->addWidget(m_shPlRes);
+        m_shYtRes = new Shelf(QStringLiteral("YouTube playlists"));
+        v->addWidget(m_shYtRes);
+        m_shYtRes->hide();
         m_shMoreRes = new Shelf(QStringLiteral("More results"));
         v->addWidget(m_shMoreRes);
         v->addStretch(1);
@@ -655,7 +735,10 @@ private:
         col->addSpacing(18);
         head->addWidget(m_plCover);
         head->addLayout(col, 1);
-        pl->addLayout(head);
+        auto* headBox = new QWidget;
+        headBox->setLayout(head);
+        m_plHead = new CollapsingBox(headBox);
+        pl->addWidget(m_plHead);
 
         auto* actions = new QHBoxLayout;
         actions->setContentsMargins(34, 6, 34, 12);
@@ -667,6 +750,9 @@ private:
         actions->addWidget(m_plHeroPlay);
         actions->addWidget(m_plHeroShuffle);
         actions->addWidget(m_plMore);
+        m_plCompact = new ElidedLabel(20, QFont::Bold, Theme::Color::fgRole());
+        m_plCompact->hide();
+        actions->addWidget(m_plCompact, 1);
         actions->addStretch(1);
         pl->addLayout(actions);
 
@@ -674,7 +760,16 @@ private:
         m_pview->setModel(m_pmodel);
         m_pview->setContextMenuPolicy(Qt::NoContextMenu);
         m_pview->viewport()->setContextMenuPolicy(Qt::CustomContextMenu);
+        pl->addWidget(new ColumnHeader(m_pview));
         pl->addWidget(m_pview, 1);
+        m_pview->setTableMode(true);
+        // scrolling down folds the big header into a compact title next to the play button
+        connect(m_pview->verticalScrollBar(), &QScrollBar::valueChanged, this, [this](int v) {
+            const bool fold = m_plHead->folded() ? v > 0
+                            : v > 30 && m_pview->verticalScrollBar()->maximum() > m_plHead->fullHeight() + 60;
+            m_plHead->setFolded(fold);
+            m_plCompact->setVisible(fold);
+        });
     }
 
     QWidget* buildPlayerBar()
@@ -763,12 +858,14 @@ private:
         rl->addStretch(1);
         rl->addWidget(m_lyricsBtn);
         rl->addWidget(m_infoBtn);
+        m_queueBtn = new QueueButton;
+        rl->addWidget(m_queueBtn);
         rl->addSpacing(6);
         rl->addWidget(m_volBtn);
         rl->addWidget(m_volume);
 
         left->setMinimumWidth(220);
-        right->setMinimumWidth(310);
+        right->setMinimumWidth(350);
         bl->addWidget(left, 1);
         bl->addWidget(center, 4);           // no alignment flag: the column (and the seek bar) fills its slot
         bl->addWidget(right, 1);
@@ -817,11 +914,12 @@ private:
         connect(&m_resultsTimer, &QTimer::timeout, this, &MainWindow::refreshSearchPage);
 
         // ---- playlist page
-        connect(m_pview, &QAbstractItemView::clicked, this, [this](const QModelIndex& ix) {
-            const int id = ix.data(IdRole).toInt();
-            if (id == m_currentId) { if (!m_resolving) togglePlay(); }
+        m_pview->onPlay = [this](int id) {
+            if (id == m_currentId && m_src == Src::Playlist && m_srcKey == m_openPl) { if (!m_resolving) togglePlay(); }
             else playFrom(m_pmodel->ids(), id, Src::Playlist, m_openPl);
-        });
+        };
+        m_pview->onMore = [this](int id, QPoint gp) { showTrackMenu(id, gp, MenuFrom::Playlist); };
+        m_pview->onReorder = [this](int from, int to) { moveInOpenPlaylist(m_pmodel->at(from).id, to - from); };
         connect(m_pview->viewport(), &QWidget::customContextMenuRequested, this, [this](const QPoint& pt) {
             const QModelIndex ix = m_pview->indexAt(pt);
             if (ix.isValid()) showTrackMenu(ix.data(IdRole).toInt(), m_pview->viewport()->mapToGlobal(pt), MenuFrom::Playlist);
@@ -830,7 +928,7 @@ private:
             if (m_src == Src::Playlist && m_srcKey == m_openPl && m_currentId >= 0) togglePlay();
             else playPlaylist(m_openPl);
         });
-        connect(m_plHeroShuffle, &QAbstractButton::clicked, this, [this] { setShuffle(!m_shuffle); });
+        connect(m_plHeroShuffle, &QAbstractButton::clicked, this, [this] { setShuffle(!m_q.shuffle()); });
         connect(m_plMore, &QAbstractButton::clicked, this, [this] {
             if (m_openPl.isEmpty()) return;
             showPlaylistMenu(m_openPl, m_plMore->mapToGlobal(QPoint(0, m_plMore->height())));
@@ -840,7 +938,7 @@ private:
         connect(m_homeBtn, &QAbstractButton::clicked, this, [this] { showHome(); });
         connect(m_refreshBtn, &QPushButton::clicked, this, [this] { fetchHome(); });
         connect(m_avatar, &QAbstractButton::clicked, this, [this] { showAccountMenu(); });
-        connect(m_themeBtn, &QPushButton::clicked, this, [this] { openThemeDialog(); });
+        connect(m_themeBtn, &QPushButton::clicked, this, [this] { openSettings(1); });
         connect(&themeBus(), &ThemeBus::changed, this, [this] { applyThemeColors(); });
         connect(m_google, &GoogleAccount::stateChanged, this, [this] { updateAvatar(); });
         connect(m_google, &GoogleAccount::avatarChanged, this, [this] { updateAvatar(); });
@@ -899,16 +997,18 @@ private:
             if (m_src == Src::Library && m_currentId >= 0) { togglePlay(); return; }
             const QVector<int> v = idsOf(m_proxy);
             if (v.isEmpty()) return;
-            playFrom(v, m_shuffle ? v[QRandomGenerator::global()->bounded(int(v.size()))] : v.first(), Src::Library);
+            playFrom(v, m_q.shuffle() ? v[QRandomGenerator::global()->bounded(int(v.size()))] : v.first(), Src::Library);
         });
         connect(m_nextBtn, &QAbstractButton::clicked, this, [this] { playNext(false); });
         connect(m_prevBtn, &QAbstractButton::clicked, this, &MainWindow::playPrev);
-        connect(m_shuffleBtn, &QAbstractButton::clicked, this, [this] { setShuffle(!m_shuffle); });
-        connect(m_heroShuffle, &QAbstractButton::clicked, this, [this] { setShuffle(!m_shuffle); });
+        connect(m_shuffleBtn, &QAbstractButton::clicked, this, [this] { setShuffle(!m_q.shuffle()); });
+        connect(m_heroShuffle, &QAbstractButton::clicked, this, [this] { setShuffle(!m_q.shuffle()); });
         connect(m_repeatBtn, &QAbstractButton::clicked, this, [this] {
-            m_repeat = (m_repeat + 1) % 3;
-            m_repeatBtn->setActive(m_repeat > 0);
-            m_repeatBtn->setRepeatOne(m_repeat == 2);
+            m_q.setRepeat(PlayQueue::Repeat((m_q.repeat() + 1) % 3));
+            m_repeatBtn->setActive(m_q.repeat() != PlayQueue::Off);
+            m_repeatBtn->setRepeatOne(m_q.repeat() == PlayQueue::One);
+            refreshQueuePanel();
+            prefetchNext();
         });
         connect(m_barCover, &CoverView::clicked, this, [this] {
             if (m_currentId < 0) return;
@@ -916,7 +1016,8 @@ private:
             else m_sheet->openSheet(false);
         });
         connect(m_lyricsBtn, &QAbstractButton::clicked, this, [this] { toggleLyrics(); });
-        connect(m_infoBtn, &QAbstractButton::clicked, this, [this] { m_infoHost->toggle(); });
+        connect(m_infoBtn, &QAbstractButton::clicked, this, [this] { m_queueHost->setOpen(false); m_infoHost->toggle(); });
+        connect(m_queueBtn, &QAbstractButton::clicked, this, [this] { toggleQueue(); });
         connect(m_addBtn, &QAbstractButton::clicked, this, [this] {
             if (m_currentId < 0) return;
             QMenu menu(this);
@@ -1013,6 +1114,7 @@ private:
             const Track* t = trackById(m_currentId);
             if (!t || !t->online || t->videoId != videoId || videoId != m_resolveVideo) return;   // stale
             m_resolving = false;
+            const quint64 refresh = std::exchange(m_refreshSession, 0);
             if (!err.isEmpty() || url.isEmpty()) {
                 m_barArtist->setText(QStringLiteral("Couldn't load: ") + err);
                 setOnlineStatus(QStringLiteral("Couldn't load stream: ") + err, true);
@@ -1029,6 +1131,8 @@ private:
                 else skipUnplayable(err);          // a removed / blocked video must not end the whole playlist
                 return;
             }
+            // Expired URL mid-song: swap it under the running session so the player isn't cut off.
+            if (refresh && m_relay->refreshUpstream(refresh, url, meta.stream.headers)) return;
             startStream(url, meta);
         });
 
@@ -1060,7 +1164,12 @@ private:
         connect(m_relay, &StreamRelay::upstreamRejected, this, [this](quint64 id) {
             if (id != m_relaySession) return;
             const Track* t = trackById(m_currentId);
-            if (t && t->online && !m_retried) { m_retried = true; resolveCurrent(); }
+            if (!t || !t->online) return;
+            if (m_refreshes >= 3 || !m_yt->available()) { m_relay->close(); return; }
+            ++m_refreshes;
+            m_refreshSession = id;
+            m_resolveVideo = t->videoId;
+            m_yt->resolve(t->videoId);             // no m_resolving: play / pause keeps working
         });
 
         m_player = new QMediaPlayer(this);
@@ -1107,20 +1216,20 @@ private:
         add(QKeySequence(Qt::Key_Space), [this] { togglePlay(); });
         add(QKeySequence(Qt::Key_Right), [this] { seekTo(m_player->position() + 5000); });
         add(QKeySequence(Qt::Key_Left),  [this] { seekTo(qMax<qint64>(0, m_player->position() - 5000)); });
-        add(QKeySequence(Qt::Key_Escape), [this] { if (m_sheet->isOpen()) m_sheet->closeSheet(); });
+        add(QKeySequence(Qt::Key_Escape), [this] { if (m_sheet->isOpen()) m_sheet->closeSheet(); else closeSettings(); });
         add(QKeySequence(Qt::CTRL | Qt::Key_O), [this] { addFiles(); });
         add(QKeySequence(Qt::CTRL | Qt::Key_N), [this] { createPlaylist(-1); });
         add(QKeySequence(Qt::CTRL | Qt::Key_I), [this] { openImportDialog(); });
-        add(QKeySequence(Qt::CTRL | Qt::Key_T), [this] { openThemeDialog(); });
+        add(QKeySequence(Qt::CTRL | Qt::Key_T), [this] { openSettings(1); });
         add(QKeySequence(Qt::CTRL | Qt::Key_F), [this] {
             QLineEdit* e = (m_stack->currentIndex() == TabLibrary) ? m_search : m_osearch;
-            if (m_stack->currentIndex() == TabPlaylist) showTab(TabHome);
+            if (m_stack->currentIndex() >= TabPlaylist) showTab(TabHome);
             if (e == m_osearch && m_stack->currentIndex() != TabHome) showTab(TabHome);
             e->setFocus();
             e->selectAll();
         });
         // Ctrl+Shift+I: toggle the Now Playing info panel
-        add(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_I), [this] { if (m_infoHost) m_infoHost->toggle(); });
+        add(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_I), [this] { if (m_infoHost) { m_queueHost->setOpen(false); m_queueBtn->setActive(false); m_infoHost->toggle(); } });
         // Ctrl+L: lyrics
         add(QKeySequence(Qt::CTRL | Qt::Key_L), [this] { toggleLyrics(); });
     }
@@ -1151,6 +1260,12 @@ private:
             fillShelf(m_shMore, m_moreItems, QStringLiteral("more"));
         }
         refreshHomePersonal();
+        QTimer::singleShot(0, this, [this] {
+            if (!m_yt->available()) return;
+            const QString artist = topRecentArtist();
+            const QString q = artist.isEmpty() ? QStringLiteral("top hits playlist") : artist + QStringLiteral(" playlist");
+            m_yt->searchPlaylists(q, [this](const QVector<YtDlp::PlaylistHit>& hits) { fillYtPlaylists(m_shYtHome, hits); });
+        });
 
         showTab(TabHome);                       // Home is always the first thing you see
         refreshToolState();
@@ -1166,8 +1281,9 @@ private:
     // =====================================================================
     void showTab(int i)
     {
-        i = qBound(0, i, 2);
-        m_stack->setCurrentIndex(i);
+        i = qBound(0, i, 3);
+        if (i != TabSettings) m_settingsPage->leave();
+        if (i != m_stack->currentIndex()) PageFade::run(m_stack, [this, i] { m_stack->setCurrentIndex(i); });
         m_navHome->setSelected(i == TabHome);
         m_navLib->setSelected(i == TabLibrary);
         updatePlaylistSelection();
@@ -1217,6 +1333,12 @@ private:
         m_oStack->setCurrentIndex(1);
         m_searchScroll->scrollToTop();
         refreshSearchPlaylists();
+        m_shYtRes->setCards({});
+        m_shYtRes->hide();
+        m_yt->searchPlaylists(q, [this, q](const QVector<YtDlp::PlaylistHit>& hits) {
+            if (q != m_osearch->text().simplified()) return;   // the person has typed something else since
+            fillYtPlaylists(m_shYtRes, hits);
+        });
         m_searchTok = m_yt->search(q, 30);
         setOnlineStatus(QStringLiteral("Searching YouTube..."));
     }
@@ -1251,6 +1373,54 @@ private:
         m_plResIds = ids;
         m_shPlRes->setCards(cards);
         m_shPlRes->setVisible(!cards.isEmpty());
+    }
+
+    void fillYtPlaylists(Shelf* shelf, const QVector<YtDlp::PlaylistHit>& hits)
+    {
+        QList<MediaCard*> cards;
+        for (const YtDlp::PlaylistHit& h : hits) {
+            const QString source = QStringLiteral("yt:") + h.id;
+            const Playlist* saved = m_store.findBySource(source);
+            auto* c = new MediaCard(MediaCard::Card, MediaCard::PlaylistCard);
+            c->setPlaylistId(saved ? saved->id : source);
+            c->setTexts(h.title, QStringLiteral("YouTube playlist"));
+            connect(m_imgCache, &ImageCache::ready, c, [c, url = h.thumb](const QString& u, const QPixmap& pm) {
+                if (u == url) c->setCovers({ pm });
+            });
+            m_imgCache->request(h.thumb);
+            connect(c, &MediaCard::activated, this, [this, h] { openYtPlaylist(h, false); });
+            connect(c, &MediaCard::playClicked, this, [this, h] { openYtPlaylist(h, true); });
+            cards.push_back(c);
+        }
+        shelf->setCards(cards);
+        shelf->setVisible(!cards.isEmpty());
+        if (shelf == m_shYtHome) applyHomeVisibility();
+    }
+
+    // Saves a YouTube playlist to the library (once), then opens or plays it like any other.
+    void openYtPlaylist(const YtDlp::PlaylistHit& h, bool play)
+    {
+        const QString source = QStringLiteral("yt:") + h.id;
+        auto show = [this, source, play] {
+            const Playlist* pl = m_store.findBySource(source);
+            if (!pl) return;
+            const QString id = pl->id;
+            openPlaylist(id);
+            if (play) playPlaylist(id);
+        };
+        if (m_store.findBySource(source)) { show(); return; }
+        showToast(QStringLiteral("Loading %1\u2026").arg(h.title));
+        QObject::disconnect(m_ytOpen);
+        auto tok = std::make_shared<quint64>(0);
+        m_ytOpen = connect(m_yt, &YtDlp::playlistImported, this,
+                [this, tok, h, source, show](quint64 t, const QString&, const QVector<OnlineItem>& items, const QString& err) {
+            if (t != *tok) return;
+            QObject::disconnect(m_ytOpen);
+            if (items.isEmpty()) { showToast(err); return; }
+            showToast(importPlaylist(h.title, source, items));
+            show();
+        });
+        *tok = m_yt->importPlaylist(h.id);
     }
 
     void refreshSearchPage()
@@ -1481,6 +1651,7 @@ private:
         vis(m_shPlaylists, (all || m_chip == 1) && m_shPlaylists->hasContent());
         vis(m_shRecent, (all || m_chip == 2) && m_shRecent->hasContent());
         vis(m_shMore, (all || m_chip == 3) && m_shMore->hasContent());
+        vis(m_shYtHome, (all || m_chip == 3) && m_shYtHome->hasContent());
         for (Shelf* s : m_disc) vis(s, (all || m_chip == 3) && s->hasContent());
 
         QString msg;
@@ -1789,6 +1960,10 @@ private:
             const QString id = pl.id;
             connect(row, &QAbstractButton::clicked, this, [this, id] { openPlaylist(id); });
             connect(row, &PlaylistRow::contextRequested, this, [this, id](const QPoint& gp) { showPlaylistMenu(id, gp); });
+            connect(row, &PlaylistRow::playRequested, this, [this, id] {
+                if (m_src == Src::Playlist && m_srcKey == id && m_currentId >= 0) togglePlay();
+                else playPlaylist(id);
+            });
             connect(row, &PlaylistRow::trackDropped, this, [this, id](int trackId) { addTrackToPlaylist(id, trackId); });
             m_plRowsLayout->insertWidget(m_plRowsLayout->count() - 1, row);
             m_plRows.push_back(row);
@@ -1896,6 +2071,7 @@ private:
             if (!t) continue;                       // file no longer exists: kept in the playlist, just not shown
             if (t->online) ensureThumb(t->id);
             ts.push_back(*t);
+            ts.last().addedMs = pl.entries[i].addedMs;
             m_plEntryIdx.push_back(i);
         }
         const QVector<int> ids = m_pmodel->appendTracks(ts);
@@ -1907,6 +2083,7 @@ private:
         const Playlist* pl = m_store.find(m_openPl);
         if (!pl) return;
         m_plName->setText(pl->name, false);
+        m_plCompact->setText(pl->name, false);
         const int n = int(pl->entries.size());
         QString meta = QStringLiteral("%1 song%2").arg(n).arg(n == 1 ? "" : "s");
         const qint64 ms = m_pmodel->totalDuration();
@@ -1939,7 +2116,9 @@ private:
             if (p2 && !p2->entries.isEmpty()) {
                 if (const Track* nt = entryTrack(p2->entries.last())) {
                     if (nt->online) ensureThumb(nt->id);
-                    m_pmodel->appendTracks(QVector<Track>{ *nt });
+                    Track row = *nt;
+                    row.addedMs = p2->entries.last().addedMs;
+                    m_pmodel->appendTracks(QVector<Track>{ row });
                     m_plEntryIdx.push_back(int(p2->entries.size()) - 1);
                     m_pview->appearIds({ nt->id });
                 }
@@ -1979,6 +2158,10 @@ private:
         if (row < 0 || to < 0 || row >= m_plEntryIdx.size() || to >= m_plEntryIdx.size()) return;
         if (!m_store.moveEntry(m_openPl, m_plEntryIdx[row], m_plEntryIdx[to])) return;
         m_pmodel->moveRow(row, to);
+        for (int r = qMin(row, to); r <= qMax(row, to); ++r) {          // glide into place
+            const int was = r == to ? row : (row < to ? r + 1 : r - 1);
+            m_pview->slide(m_pmodel->at(r).id, (was - r) * 58.0);
+        }
         if (const Playlist* pl = m_store.find(m_openPl)) rebuildEntryIdx(*pl);
         syncQueueToPlaylist(m_openPl);
         refreshPlaylistVisuals();
@@ -2045,7 +2228,7 @@ private:
         if (!pl) return;
         const QVector<int> v = idsForPlaylist(*pl);
         if (v.isEmpty()) { showToast(QStringLiteral("This playlist is empty")); return; }
-        playFrom(v, m_shuffle ? v[QRandomGenerator::global()->bounded(int(v.size()))] : v.first(),
+        playFrom(v, m_q.shuffle() ? v[QRandomGenerator::global()->bounded(int(v.size()))] : v.first(),
                  Src::Playlist, id);
     }
 
@@ -2119,12 +2302,6 @@ private:
         else                 handleAddChoice(am, a, id);
     }
 
-    void openThemeDialog()
-    {
-        ThemeDialog dlg(this);
-        dlg.exec();
-    }
-
     // Widgets that were given fixed colours when they were built follow the theme here.
     void applyThemeColors()
     {
@@ -2169,7 +2346,7 @@ private:
         QAction* a = menu.exec(m_avatar->mapToGlobal(QPoint(m_avatar->width() - 180, m_avatar->height() + 4)));
         if (!a) return;
         if (a == imp) openImportDialog();
-        else if (a == thm) openThemeDialog();
+        else if (a == thm) openSettings(1);
         else if (a == out) { m_google->signOut(); showToast(QStringLiteral("Signed out of Google")); }
     }
 
@@ -2191,16 +2368,6 @@ private:
     }
 
     void showToast(const QString& text) { m_toast->showMessage(text, 94 + 16); }
-
-    void openSettingsDialog()
-    {
-        if (!m_settingsDialog) {
-            m_settingsDialog = new SettingsDialog(m_google, m_rpc, this);
-        }
-        m_settingsDialog->show();
-        m_settingsDialog->raise();
-        m_settingsDialog->activateWindow();
-    }
 
     // =====================================================================
     //  Library
@@ -2246,11 +2413,6 @@ private:
             m_player->setSource(QUrl());
             m_currentId = -1;
         }
-        m_history.removeAll(id);
-        m_queue.removeAll(id);
-        m_userQ.removeAll(id);
-        const int oi = m_order.indexOf(id);
-        if (oi >= 0) { m_order.removeAt(oi); if (oi <= m_pos) --m_pos; }
         m_model->remove(id);
         savePaths();
         if (cur) refreshNowPlaying();
@@ -2300,27 +2462,10 @@ private:
     // Starts a song and remembers the list it came from as the queue.
     void playFrom(const QVector<int>& queue, int id, Src src, const QString& key = QString())
     {
-        m_queue = queue;
-        m_userQ.clear();
         m_src = src;
         m_srcKey = key;
-        rebuildOrder(id);
+        m_q.play(queue, id);
         playId(id);
-    }
-
-    // m_queue is the list as it is shown; m_order is the order it is actually played in: the same,
-    // or a shuffle that starts with `firstId` and plays every song once before anything repeats.
-    void rebuildOrder(int firstId)
-    {
-        m_order = m_queue;
-        if (m_shuffle) {
-            std::shuffle(m_order.begin(), m_order.end(), *QRandomGenerator::global());
-            const int i = m_order.indexOf(firstId);
-            if (i > 0) std::swap(m_order[0], m_order[i]);
-            m_pos = (i >= 0) ? 0 : -1;
-        } else {
-            m_pos = m_order.indexOf(firstId);
-        }
     }
 
     // Keeps the running queue in step with a playlist that is being edited while it plays.
@@ -2329,29 +2474,9 @@ private:
         if (m_src != Src::Playlist || m_srcKey != plId) return;
         const Playlist* pl = m_store.find(plId);
         if (!pl) return;
-        const QVector<int> fresh = idsForPlaylist(*pl);
-        const QSet<int> have(fresh.begin(), fresh.end());
-        const int anchor = (m_pos >= 0 && m_pos < m_order.size()) ? m_order[m_pos] : -1;
-        int before = 0;                                   // songs before the anchor that survived
-        for (int i = 0; i < m_pos && i < m_order.size(); ++i) if (have.contains(m_order[i])) ++before;
-        const bool anchorKept = (anchor >= 0 && have.contains(anchor));
-        m_queue = fresh;
-        if (!m_shuffle) {
-            m_order = fresh;
-            m_pos = anchorKept ? fresh.indexOf(anchor) : before - 1;
-            return;
-        }
-        QVector<int> keep;                                // shuffled: keep the existing order
-        for (int id : m_order) if (have.contains(id)) keep.push_back(id);
-        m_pos = anchorKept ? keep.indexOf(anchor) : before - 1;
-        const QSet<int> kept(keep.begin(), keep.end());
-        for (int id : fresh) {                            // ...and slot new songs in somewhere ahead
-            if (kept.contains(id)) continue;
-            const int lo = m_pos + 1;
-            const int at = lo + int(QRandomGenerator::global()->bounded(int(keep.size()) - lo + 1));
-            keep.insert(at, id);
-        }
-        m_order = keep;
+        m_q.updateContext(idsForPlaylist(*pl));
+        refreshQueuePanel();
+        prefetchNext();
     }
 
     // "Play next" (front) / "Add to queue" (back). These play before the rest of the list continues.
@@ -2359,12 +2484,13 @@ private:
     {
         if (!trackById(id)) return;
         if (m_currentId < 0) { playFrom(QVector<int>{ id }, id, Src::Other); return; }
-        if (atFront) m_userQ.prepend(id); else m_userQ.append(id);
+        if (atFront) m_q.playNext(id); else m_q.addToQueue(id);
+        refreshQueuePanel();
         showToast(atFront ? QStringLiteral("Playing next") : QStringLiteral("Added to queue"));
         prefetchNext();
     }
 
-    void playId(int id, bool pushHistory = true, bool fromUserQ = false)
+    void playId(int id)
     {
         const Track* t = trackById(id);
         if (!t) return;
@@ -2373,14 +2499,6 @@ private:
         const QString path = t->path;
         noteRecent(*t);
 
-        if (!fromUserQ) {
-            const int ix = m_order.indexOf(id);
-            if (ix >= 0) m_pos = ix;
-        }
-        if (pushHistory && m_currentId >= 0 && m_currentId != id) {
-            m_history.push_back(m_currentId);
-            if (m_history.size() > 300) m_history.removeFirst();
-        }
         m_currentId = id;
         m_lastPos = 0;
         m_posClock.restart();
@@ -2389,6 +2507,9 @@ private:
         setTimeLabel(0);
         m_yt->cancelResolve();
         m_resolving = false;
+        m_refreshSession = 0;
+        m_refreshes = 0;
+        refreshQueuePanel();
 
         if (online) {
             // Online: stop whatever is playing, then use the stream we already prefetched, or resolve a fresh one.
@@ -2446,7 +2567,7 @@ private:
     void prefetchNext()
     {
         if (!m_yt->available()) return;
-        const int id = peekNext();
+        const int id = m_q.peek();
         if (id < 0 || id == m_currentId) return;
         const Track* t = trackById(id);
         if (!t || !t->online) return;
@@ -2467,6 +2588,7 @@ private:
         if (!t || !t->online) return;
         if (!m_yt->available()) { refreshToolState(); showBanner(Banner::Setup); return; }
         m_resolving = true;
+        m_refreshSession = 0;       // a full reload replaces any pending URL swap
         m_resolveVideo = t->videoId;
         m_yt->resolve(t->videoId);
         m_barArtist->setText(QStringLiteral("Loading stream..."));
@@ -2486,7 +2608,7 @@ private:
         switch (m_stack->currentIndex()) {
         case TabLibrary: {
             const QVector<int> v = idsOf(m_proxy);
-            if (!v.isEmpty()) playFrom(v, m_shuffle ? v[QRandomGenerator::global()->bounded(int(v.size()))] : v.first(), Src::Library);
+            if (!v.isEmpty()) playFrom(v, m_q.shuffle() ? v[QRandomGenerator::global()->bounded(int(v.size()))] : v.first(), Src::Library);
             break;
         }
         case TabPlaylist:
@@ -2500,47 +2622,10 @@ private:
         }
     }
 
-    // The next song of the list (not the "play next" queue). `commit` allows reshuffling at the end of a
-    // shuffled list; a peek must not change anything.
-    int contextNext(bool fromEnd, bool commit)
+    void playNext(bool automatic)
     {
-        const int n = int(m_order.size());
-        if (n == 0) return -1;
-        for (int p = m_pos + 1; p < n; ++p)                 // skip songs that no longer resolve
-            if (trackById(m_order[p])) return m_order[p];
-        // end of the list
-        if (m_repeat != 1 && fromEnd) return -1;            // repeat off: stop
-        if (m_shuffle && n > 1) {                           // wrap around with a fresh shuffle
-            if (!commit) return -1;
-            std::shuffle(m_order.begin(), m_order.end(), *QRandomGenerator::global());
-            if (m_order[0] == m_currentId)
-                std::swap(m_order[0], m_order[1 + int(QRandomGenerator::global()->bounded(n - 1))]);
-        }
-        for (int i = 0; i < n; ++i) if (trackById(m_order[i])) return m_order[i];
-        return -1;
-    }
-
-    // Returns the id of the next track, or -1 when playback should stop. Consumes the "play next" queue.
-    int pickNext(bool fromEnd)
-    {
-        m_pickedFromUserQ = false;
-        while (!m_userQ.isEmpty()) {
-            const int id = m_userQ.takeFirst();
-            if (trackById(id)) { m_pickedFromUserQ = true; return id; }
-        }
-        return contextNext(fromEnd, true);
-    }
-
-    int peekNext()
-    {
-        for (int id : m_userQ) if (trackById(id)) return id;
-        return contextNext(true, false);
-    }
-
-    void playNext(bool fromEnd)
-    {
-        const int id = pickNext(fromEnd);
-        if (id >= 0) playId(id, true, m_pickedFromUserQ);
+        const int id = m_q.next(automatic);
+        if (id >= 0) playId(id);
     }
 
     // The current song can't be played (deleted video, missing file...): move on instead of stopping dead.
@@ -2554,11 +2639,11 @@ private:
             return false;
         }
         const QString msg = QStringLiteral("Skipped \"%1\": %2").arg(t->title, why);
-        const int next = pickNext(true);
-        if (next < 0) return false;
+        const int next = m_q.next(false);            // never retry the broken song, even on "repeat one"
+        if (next < 0 || next == m_currentId) return false;
         ++m_skipStreak;
         showToast(msg);
-        playId(next, true, m_pickedFromUserQ);
+        playId(next);
         return true;
     }
 
@@ -2566,20 +2651,14 @@ private:
     {
         if (m_currentId < 0) return;
         if (m_player->position() > 3000) { seekTo(0); return; }
-        while (!m_history.isEmpty()) {
-            const int id = m_history.takeLast();
-            if (trackById(id)) { playId(id, false); return; }
-        }
-        QVector<int> v;
-        for (int id : m_order) if (trackById(id)) v.push_back(id);
-        if (v.isEmpty()) return;
-        const int pos = v.indexOf(m_currentId);
-        playId(v[pos <= 0 ? v.size() - 1 : pos - 1], false);
+        const int id = m_q.previous();
+        if (id == m_currentId) seekTo(0);
+        else if (id >= 0) playId(id);
     }
 
     void onEnded()
     {
-        if (m_repeat == 2) {
+        if (m_q.repeat() == PlayQueue::One) {
             m_player->setPosition(0);
             m_player->play();
             m_lastPos = 0;
@@ -2613,17 +2692,12 @@ private:
 
     void setShuffle(bool on)
     {
-        const bool changed = (on != m_shuffle);
-        m_shuffle = on;
+        m_q.setShuffle(on);
         m_shuffleBtn->setActive(on);
         m_heroShuffle->setActive(on);
         m_plHeroShuffle->setActive(on);
-        if (changed && !m_queue.isEmpty()) {
-            // keep playing the same song; the rest of the list is re-ordered around it
-            const int anchor = (m_pos >= 0 && m_pos < m_order.size()) ? m_order[m_pos] : m_currentId;
-            rebuildOrder(anchor);
-            prefetchNext();
-        }
+        refreshQueuePanel();
+        prefetchNext();
     }
 
     void applyVolume(qreal v)
@@ -2827,7 +2901,7 @@ private:
         info.stream = stream;
 
         // next in queue
-        const int nextId = peekNext();
+        const int nextId = m_q.peek();
         if (const Track* nt = (nextId >= 0 && nextId != m_currentId) ? trackById(nextId) : nullptr) {
             info.hasNext = true;
             info.nextTitle = nt->title;
@@ -2927,6 +3001,8 @@ private:
     bool          m_cacheDirty = false;
     bool          m_resolving = false;
     bool          m_retried = false;
+    quint64       m_refreshSession = 0;    // relay session waiting for a fresh URL
+    int           m_refreshes = 0;         // URL refreshes for the current song
     QString       m_resolveVideo;
 
     // banner (install / update yt-dlp)
@@ -2959,15 +3035,15 @@ private:
     qint64        m_lastPos = 0;
     int           m_lastSec = -1;
     int           m_currentId = -1;
-    int           m_repeat = 0;           // 0 off, 1 all, 2 one
-    bool          m_shuffle = false;
+    PlayQueue     m_q;                    // order, "add to queue", shuffle and repeat
+    QueuePanel*   m_queuePanel = nullptr;
+    SlideHost*    m_queueHost = nullptr;
+    QueueButton*  m_queueBtn = nullptr;
+    SettingsPage* m_settingsPage = nullptr;
+    CollapsingBox* m_plHead = nullptr;
+    ElidedLabel*  m_plCompact = nullptr;
+    int           m_backTab = TabHome;
     qreal         m_preMute = 0.7;
-    QVector<int>  m_history;
-    QVector<int>  m_queue;                // the list the current song was started from, as shown
-    QVector<int>  m_order;                // ...in the order it plays (shuffled or not)
-    int           m_pos = -1;             // where we are in m_order
-    QVector<int>  m_userQ;                // "Play next" / "Add to queue": plays before the list continues
-    bool          m_pickedFromUserQ = false;
     int           m_skipStreak = 0;       // unplayable songs skipped in a row
     Src           m_src = Src::None;
     QString       m_srcKey;
@@ -2998,12 +3074,14 @@ private:
 
     // Deezer chart service (trending songs, popular artists/albums)
     ChartService*     m_charts = nullptr;
+    Shelf*            m_shYtRes = nullptr;
+    Shelf*            m_shYtHome = nullptr;
+    QMetaObject::Connection m_ytOpen;
     ImageCache*       m_imgCache = nullptr;
     QVector<Track>    m_chartSongs;
     QVector<ChartItem> m_chartArtists, m_chartAlbums;
 
     // Settings dialog
-    SettingsDialog* m_settingsDialog = nullptr;
 
     // Discord Rich Presence
     DiscordRpc*    m_rpc = nullptr;

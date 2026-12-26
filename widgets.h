@@ -55,10 +55,16 @@ public:
     {
         m_target = target;
         m_anim->stop();
-        m_anim->setStartValue(m_value);
-        m_anim->setEndValue(target);
-        m_anim->setDuration(ms);
-        m_anim->setEasingCurve(curve);
+        {
+            // Reconfiguring a finished animation makes Qt emit its old/new END value straight
+            // away, which made panels vanish or jump before the animation had even started.
+            const QSignalBlocker block(m_anim);
+            m_anim->setStartValue(m_value);
+            m_anim->setEndValue(target);
+            m_anim->setDuration(ms);
+            m_anim->setEasingCurve(curve);
+            m_anim->setCurrentTime(0);
+        }
         m_anim->start();
     }
 

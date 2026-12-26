@@ -111,14 +111,12 @@ private:
     QColor  m_c{Qt::gray};
 };
 
-class ThemeDialog : public QDialog
+class ThemeDialog : public QWidget
 {
 public:
-    explicit ThemeDialog(QWidget* parent) : QDialog(parent), m_orig(Theme::cur()), m_d(Theme::cur())
+    std::function<void()> onDone;
+    explicit ThemeDialog(QWidget* parent) : QWidget(parent), m_orig(Theme::cur()), m_d(Theme::cur())
     {
-        setWindowTitle(QStringLiteral("Themes"));
-        setMinimumSize(640, 540);
-        resize(780, 780);
         sty(this, pulseDialogStyle());
 
         // the custom slot starts from what the user saved before, or from the current look
@@ -273,28 +271,28 @@ public:
         row->addWidget(done);
         root->addLayout(row);
         connect(reset, &QPushButton::clicked, this, [this] { resetDefault(); });
-        connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
-        connect(done, &QPushButton::clicked, this, &QDialog::accept);
+        connect(cancel, &QPushButton::clicked, this, &ThemeDialog::reject);
+        connect(done, &QPushButton::clicked, this, &ThemeDialog::accept);
 
         syncAll();
     }
 
-    void accept() override
+    void accept()
     {
         m_timer.stop();
         Theme::setTheme(m_d, true, true);
         if (m_d.id == QLatin1String("custom")) m_custom = m_d;
         // old managed background copies that are no longer in use
         cleanupImages(m_d.image);
-        QDialog::accept();
+        if (onDone) onDone();
     }
 
-    void reject() override
+    void reject()
     {
         m_timer.stop();
         Theme::setTheme(m_orig, false, true);
         cleanupImages(m_orig.image);
-        QDialog::reject();
+        if (onDone) onDone();
     }
 
 private:

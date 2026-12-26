@@ -28,6 +28,8 @@ add_executable(Pulsify WIN32 MACOSX_BUNDLE
     library.h
     online.h
     playlists.h
+    playqueue.h
+    panels.h
     # Google / YouTube account
     google.h
     # Import dialogs (classic YouTube import + multi-source CSV/text import)
@@ -48,7 +50,7 @@ add_executable(Pulsify WIN32 MACOSX_BUNDLE
 target_link_libraries(Pulsify PRIVATE Qt6::Widgets Qt6::Multimedia Qt6::Network)
 target_compile_options(Pulsify PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
 # MinGW: main.cpp with all headers inlined exceeds the default PE section limit
-target_compile_options(Pulsify PRIVATE $<$<CXX_COMPILER_ID:GNU>:-Wa,-mbig-obj>)
+target_compile_options(Pulsify PRIVATE $<$<BOOL:${MINGW}>:-Wa,-mbig-obj>)
 
 if(PULSE_DISCORD_CLIENT_ID)
     target_compile_definitions(Pulsify PRIVATE "PULSE_DISCORD_CLIENT_ID=\"${PULSE_DISCORD_CLIENT_ID}\"")
@@ -59,3 +61,12 @@ endif()
 if(PULSE_GOOGLE_CLIENT_SECRET)
     target_compile_definitions(Pulsify PRIVATE "PULSE_GOOGLE_CLIENT_SECRET=\"${PULSE_GOOGLE_CLIENT_SECRET}\"")
 endif()
+
+# NewPipe backend (optional at run time, needs Java): keep the jar next to the executable
+add_custom_command(TARGET Pulsify POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${CMAKE_CURRENT_SOURCE_DIR}/newpipe/newpipe-bridge.jar" "$<TARGET_FILE_DIR:Pulsify>")
+
+enable_testing()
+add_executable(test_playqueue tests/test_playqueue.cpp)
+target_link_libraries(test_playqueue PRIVATE Qt6::Core)
+add_test(NAME playqueue COMMAND test_playqueue)

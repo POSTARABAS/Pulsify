@@ -1,5 +1,10 @@
 #pragma once
-#include <QtWidgets>
+#include <QApplication>
+#include <QListView>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QScrollBar>
+#include <QStyledItemDelegate>
 #include <QMediaPlayer>
 #include <QMediaMetaData>
 #include <QQueue>
@@ -45,6 +50,7 @@ struct Track {
 
     bool pending() const { return online && videoId.isEmpty() && !query.isEmpty(); }
     QString key()  const { return online ? (QStringLiteral("yt:") + videoId) : path; }
+    qint64  addedMs = 0;          // only set for rows of a playlist page
 };
 
 // ============================================================================
@@ -107,8 +113,11 @@ private:
         r.album = md.stringValue(QMediaMetaData::AlbumTitle);
         r.durationMs = m_player->duration();
         r.cover = md.value(QMediaMetaData::CoverArtImage).value<QImage>();
+#if QT_VERSION < QT_VERSION_CHECK(6, 5, 0)
+        // newer Qt folds the thumbnail into CoverArtImage and deprecates this key
         if (r.cover.isNull())
             r.cover = md.value(QMediaMetaData::ThumbnailImage).value<QImage>();
+#endif
 
         m_busy = false;
         m_player->setSource(QUrl());
@@ -126,6 +135,24 @@ private:
 // ============================================================================
 //  TrackModel
 // ============================================================================
+constexpr int kAddedRole = Qt::UserRole + 40;
+
+// Column positions shared by a playlist's rows and the header above them.
+struct TableCols {
+    bool album, added;
+    qreal albumX, addedX, durR, moreX, titleEnd;
+    explicit TableCols(const QRectF& r)
+    {
+        album = r.width() > 560;
+        added = r.width() > 780;
+        albumX = r.left() + r.width() * (added ? 0.46 : 0.56);
+        addedX = r.left() + r.width() * 0.70;
+        durR = r.right() - 52;
+        moreX = r.right() - 26;
+        titleEnd = (album ? albumX : durR - 60) - 16;
+    }
+};
+
 class TrackModel : public QAbstractListModel
 {
     Q_OBJECT
@@ -150,6 +177,7 @@ public:
         case CoverRole:       return t.thumb;
         case SearchRole:      return t.title + QLatin1Char(' ') + t.artist + QLatin1Char(' ') + t.album;
         case PendingRole:     return t.pending();
+        case kAddedRole:      return t.addedMs;
         }
         return {};
     }
@@ -399,6 +427,9 @@ struct RowStateProvider {
     virtual int   currentId() const = 0;
     virtual bool  nowPlaying() const = 0;
     virtual qreal clockSec() const = 0;
+    virtual bool  tableMode() const = 0;
+    virtual int   selectedId() const = 0;
+    virtual qreal offsetOf(int id) const = 0;
 };
 
 // ============================================================================
@@ -423,7 +454,13 @@ public:
         p->setOpacity(qBound<qreal>(0.0, app, 1.0));
 
         QRectF r = QRectF(opt.rect).adjusted(10, 3, -10, -3);
-        r.translate(0, (1.0 - app) * 18.0);
+        r.translate(0, (1.0 - app) * 18.0 + m_st->offsetOf(id));
+        const bool table = m_st->tableMode();
+        if (table && id == m_st->selectedId()) {
+            p->setPen(Qt::NoPen);
+            p->setBrush(Theme::fgA(40));
+            p->drawRoundedRect(r, 8, 8);
+        }
 
         if (hov > 0.002) {
             p->setPen(Qt::NoPen);
@@ -433,7 +470,17 @@ public:
 
         // --- leading column: number / play arrow / equalizer
         const QPointF c(r.left() + 30, r.center().y());
-        if (current) {
+        if (current && table && hov > 0.5) {
+            p->setPen(Qt::NoPen);
+            p->setBrush(Theme::fg());
+            if (m_st->nowPlaying()) {
+                p->drawRect(QRectF(c.x() - 6, c.y() - 7, 4, 14));
+                p->drawRect(QRectF(c.x() + 2, c.y() - 7, 4, 14));
+            } else {
+                p->drawPolygon(QPolygonF() << QPointF(c.x() - 5.5, c.y() - 7) << QPointF(c.x() + 7, c.y())
+                                           << QPointF(c.x() - 5.5, c.y() + 7));
+            }
+        } else if (current) {
             drawEq(p, c);
         } else {
             QColor nc = Theme::subtext();
@@ -460,9 +507,10 @@ public:
         const qreal textX = tr.right() + 14;
         const qreal durW = 60;
         const QRectF durR(r.right() - 18 - durW, r.top(), durW, r.height());
-        const bool showAlbum = r.width() > 760;
-        const qreal albumX = r.left() + r.width() * 0.56;
-        const qreal titleRight = (showAlbum ? albumX : durR.left()) - 16;
+        const TableCols cols(r);
+        const bool showAlbum = table ? cols.album : r.width() > 760;
+        const qreal albumX = table ? cols.albumX : r.left() + r.width() * 0.56;
+        const qreal titleRight = table ? cols.titleEnd : (showAlbum ? albumX : durR.left()) - 16;
 
         const QFont tf = Theme::font(15, QFont::Medium);
         const QFont af = Theme::font(13);
@@ -480,7 +528,7 @@ public:
                     afm.elidedText(ix.data(ArtistRole).toString(), Qt::ElideRight, tw));
 
         if (showAlbum) {
-            const int aw = int(durR.left() - 16 - albumX);
+            const int aw = int((table && cols.added ? cols.addedX : durR.left()) - 16 - albumX);
             p->setPen(Theme::mix(Theme::subtext(), Theme::fg(), hov * 0.6));
             p->drawText(QRectF(albumX, r.top(), aw, r.height()), int(Qt::AlignLeft | Qt::AlignVCenter),
                         afm.elidedText(ix.data(AlbumRole).toString(), Qt::ElideRight, aw));
@@ -488,13 +536,40 @@ public:
 
         const qint64 dur = ix.data(DurationRole).toLongLong();
         p->setPen(Theme::subtext());
-        p->drawText(durR, int(Qt::AlignRight | Qt::AlignVCenter),
+        QRectF timeR = durR;
+        if (table) {
+            timeR.moveRight(cols.durR);
+            if (cols.added)
+                p->drawText(QRectF(cols.addedX, r.top(), 130, r.height()), int(Qt::AlignLeft | Qt::AlignVCenter),
+                            addedText(ix.data(kAddedRole).toLongLong()));
+            if (hov > 0.02) {
+                p->save();
+                p->setOpacity(p->opacity() * hov);
+                p->setPen(Qt::NoPen);
+                p->setBrush(Theme::fg());
+                for (int k = -1; k <= 1; ++k) p->drawEllipse(QPointF(cols.moreX + k * 6, r.center().y()), 1.8, 1.8);
+                p->restore();
+                p->setPen(Theme::subtext());
+            }
+        }
+        p->drawText(timeR, int(Qt::AlignRight | Qt::AlignVCenter),
                     dur > 0 ? fmtTime(dur) : QStringLiteral("--:--"));
 
         p->restore();
     }
 
 private:
+    static QString addedText(qint64 ms)
+    {
+        if (ms <= 0) return QStringLiteral("\u2014");
+        const QDateTime when = QDateTime::fromMSecsSinceEpoch(ms);
+        const qint64 days = when.date().daysTo(QDate::currentDate());
+        if (days <= 0) return QStringLiteral("Today");
+        if (days == 1) return QStringLiteral("Yesterday");
+        if (days < 28) return QStringLiteral("%1 days ago").arg(days);
+        return QLocale(QLocale::English).toString(when.date(), QStringLiteral("d MMM yyyy"));
+    }
+
     void drawEq(QPainter* p, const QPointF& c) const
     {
         p->setPen(Qt::NoPen);
@@ -540,9 +615,28 @@ public:
         m_clock.start();
     }
 
+    // ---- playlist page behaviour: one click selects, the number column or a double click plays
+    std::function<void(int)> onPlay;
+    std::function<void(int, QPoint)> onMore;
+    std::function<void(int, int)> onReorder;          // from row, to row
+    void setTableMode(bool on) { m_table = on; setAcceptDrops(on); viewport()->setAcceptDrops(on); }
+
+    // Rows that just changed place glide from where they were.
+    void slide(int id, qreal fromDy)
+    {
+        Tween* t = tweenFor(m_shift, id);
+        t->set(fromDy);
+        t->to(0.0, 260, QEasingCurve::OutCubic);
+    }
+
     void setEmptyText(const QString& t) { m_empty = t; viewport()->update(); }
 
-    void resetRowState() { m_hover.clear(); m_appear.clear(); viewport()->update(); }
+    void resetRowState()
+    {
+        for (auto* m : { &m_hover, &m_appear, &m_shift }) { qDeleteAll(*m); m->clear(); }
+        m_hoverId = m_selected = -1;
+        viewport()->update();
+    }
 
     // false = the list never scrolls by itself (it sits inside a page that scrolls instead)
     void setScrollable(bool s)
@@ -581,6 +675,9 @@ public:
     int   currentId() const override      { return m_cur; }
     bool  nowPlaying() const override     { return m_playing; }
     qreal clockSec() const override       { return m_clock.elapsed() / 1000.0; }
+    bool  tableMode() const override      { return m_table; }
+    int   selectedId() const override     { return m_selected; }
+    qreal offsetOf(int id) const override { Tween* t = m_shift.value(id, nullptr); return t ? t->value() : 0.0; }
 
 protected:
     void mousePressEvent(QMouseEvent* e) override
@@ -606,6 +703,51 @@ protected:
         QListView::mouseMoveEvent(e);
         updateHover(e->position().toPoint());
     }
+    void mouseReleaseEvent(QMouseEvent* e) override
+    {
+        QListView::mouseReleaseEvent(e);
+        if (!m_table || e->button() != Qt::LeftButton) return;
+        const QPoint pos = e->position().toPoint();
+        const QModelIndex ix = indexAt(pos);
+        const int id = m_pressId;
+        m_pressId = -1;
+        if (!ix.isValid() || ix.data(IdRole).toInt() != id) return;
+        m_selected = id;
+        viewport()->update();
+        const QRectF r = QRectF(visualRect(ix)).adjusted(10, 3, -10, -3);
+        if (pos.x() < r.left() + 60) { if (onPlay) onPlay(id); }
+        else if (pos.x() > TableCols(r).moreX - 16) { if (onMore) onMore(id, viewport()->mapToGlobal(pos)); }
+    }
+    void mouseDoubleClickEvent(QMouseEvent* e) override
+    {
+        if (!m_table || e->button() != Qt::LeftButton) { QListView::mouseDoubleClickEvent(e); return; }
+        const QModelIndex ix = indexAt(e->position().toPoint());
+        if (ix.isValid() && e->position().x() >= 70 && onPlay) onPlay(ix.data(IdRole).toInt());
+    }
+    void dragEnterEvent(QDragEnterEvent* e) override { acceptReorder(e); }
+    void dragMoveEvent(QDragMoveEvent* e) override
+    {
+        acceptReorder(e);
+        m_dropRow = e->isAccepted() ? dropRow(e->position().toPoint()) : -1;
+        viewport()->update();
+    }
+    void dragLeaveEvent(QDragLeaveEvent*) override { m_dropRow = -1; viewport()->update(); }
+    void dropEvent(QDropEvent* e) override
+    {
+        const int gap = m_dropRow;
+        m_dropRow = -1;
+        viewport()->update();
+        if (e->source() != this || gap < 0) return;
+        const int id = e->mimeData()->data(QLatin1String(kTrackMime)).toInt();
+        for (int from = 0; from < model()->rowCount(); ++from) {
+            if (model()->index(from, 0).data(IdRole).toInt() != id) continue;
+            const int to = gap > from ? gap - 1 : gap;
+            e->acceptProposedAction();
+            if (to != from && onReorder) onReorder(from, to);
+            return;
+        }
+    }
+
     void leaveEvent(QEvent* e) override
     {
         QListView::leaveEvent(e);
@@ -636,6 +778,12 @@ protected:
     void paintEvent(QPaintEvent* e) override
     {
         QListView::paintEvent(e);
+        if (m_dropRow >= 0 && model()->rowCount() > 0) {
+            const bool end = m_dropRow >= model()->rowCount();
+            const QRect v = visualRect(model()->index(end ? model()->rowCount() - 1 : m_dropRow, 0));
+            QPainter p(viewport());
+            p.fillRect(10, (end ? v.bottom() : v.top()) - 1, viewport()->width() - 20, 2, Theme::accent());
+        }
         if (model() && model()->rowCount() == 0 && !m_empty.isEmpty()) {
             QPainter p(viewport());
             p.setRenderHint(QPainter::TextAntialiasing);
@@ -647,6 +795,20 @@ protected:
     }
 
 private:
+    void acceptReorder(QDropEvent* e)
+    {
+        if (m_table && e->source() == this && e->mimeData()->hasFormat(QLatin1String(kTrackMime)))
+            e->acceptProposedAction();
+        else
+            e->ignore();
+    }
+    int dropRow(const QPoint& pos) const
+    {
+        const QModelIndex ix = indexAt(pos);
+        if (!ix.isValid()) return model()->rowCount();
+        return ix.row() + (pos.y() > visualRect(ix).center().y() ? 1 : 0);
+    }
+
     void startTrackDrag()
     {
         const int id = m_pressId;
@@ -705,7 +867,10 @@ private:
         viewport()->setCursor(id >= 0 ? Qt::PointingHandCursor : Qt::ArrowCursor);
     }
 
-    QHash<int, Tween*> m_hover, m_appear;
+    QHash<int, Tween*> m_hover, m_appear, m_shift;
+    bool m_table = false;
+    int  m_selected = -1;
+    int  m_dropRow = -1;
     QPropertyAnimation* m_scroll = nullptr;
     QTimer*  m_eq = nullptr;
     QElapsedTimer m_clock;

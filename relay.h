@@ -92,14 +92,18 @@ public:
     }
 
     // The upstream URL expired: swap in a fresh one; stalled connections resume by themselves.
-    void refreshUpstream(quint64 id, const QString& url, const RelaySession::Headers& headers)
+    // Returns false if the session is gone or the new URL is a different file (byte offsets wouldn't match).
+    bool refreshUpstream(quint64 id, const QString& url, const RelaySession::Headers& headers)
     {
-        if (!m_sess || m_sess->id != id) return;
+        if (!m_sess || m_sess->id != id) return false;
+        const qint64 clen = QUrlQuery(QUrl(url)).queryItemValue(QStringLiteral("clen")).toLongLong();
+        if (clen > 0 && clen != m_sess->total) return false;
         m_sess->url = QUrl(url);
         if (!headers.isEmpty()) m_sess->headers = headers;
         ++m_sess->urlGen;
         m_sess->rejectReported = false;
         emit sessionRefreshed(id);
+        return true;
     }
 
     void close()
@@ -341,7 +345,7 @@ private:
             if (!s) { m_sock->abort(); return; }
             if (s->urlGen != m_gen) { m_retry.start(0); return; }      // already replaced: just try again
             m_waiting = true;
-            m_wait.start(25000);
+            m_wait.start(65000);   // a resolve may take up to 60 s
             m_r->reportRejected(m_sid, m_gen);
             return;
         }
